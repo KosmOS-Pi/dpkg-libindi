@@ -1,7 +1,8 @@
 Source: libindi
 Section: misc
 Priority: optional
-Maintainer: Matteo Piscitelli <matteo@matteopiscitelli.it>
+Maintainer: KosmOS Packaging Team <packages@kosmos-pi.org>
+Uploaders: Matteo Piscitelli <matteo@kosmos-pi.org>
 Build-Depends: debhelper-compat (= 13),
                cdbs,
                cmake (>= 3.0),
