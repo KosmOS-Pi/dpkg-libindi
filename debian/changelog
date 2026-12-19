@@ -1,3 +1,9 @@
+libindi (2.2.6.1+kosmos-1~deb13) trixie; urgency=medium
+
+  * Update to INDI 2.2.6.1, on trixie.
+
+ -- Matteo Piscitelli <matteo@kosmos-pi.org>  Sat, 19 Dec 2026 01:21:39 +0100
+
 libindi (2.2.5+kosmos-3~deb13) trixie; urgency=medium
 
   * Update maintainer.
