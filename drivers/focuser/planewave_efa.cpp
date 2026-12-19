@@ -40,15 +40,15 @@ static std::unique_ptr<EFA> steelDrive(new EFA());
 /////////////////////////////////////////////////////////////////////////////
 EFA::EFA()
 {
-    setVersion(1, 4);
+    setVersion(1, 6);
 
     // Focuser Capabilities
+    // No variable speed: the EFA has no speed setting. MTR_PMSLEW_RATE / MTR_NMSLEW_RATE start a move.
     FI::SetCapability(FOCUSER_CAN_ABS_MOVE |
                       FOCUSER_CAN_REL_MOVE |
                       FOCUSER_CAN_ABORT    |
                       FOCUSER_CAN_REVERSE  |
-                      FOCUSER_CAN_SYNC     |
-                      FOCUSER_HAS_VARIABLE_SPEED);
+                      FOCUSER_CAN_SYNC);
 }
 
 bool EFA::initProperties()
@@ -109,11 +109,15 @@ bool EFA::initProperties()
     StopDetectSP.fill(getDeviceName(), "FOCUS_STOP_DETECT", "Stop Detection",
                       OPTIONS_TAB, IP_RW, ISR_1OFMANY, 0, IPS_IDLE);
 
-    // Setup focuser speed limits (rates 1–9 supported by the EFA hardware)
-    FocusSpeedNP[0].setMin(1);
-    FocusSpeedNP[0].setMax(9);
-    FocusSpeedNP[0].setValue(4);
-    FocusSpeedNP[0].setStep(1);
+    // Steps per micron: converts the encoder position to microns of focuser travel.
+    StepsPerMicronNP[0].fill("STEPS_PER_MICRON", "Steps/Micron", "%.3f", 0.1, 10000., 1., DEFAULT_STEPS_PER_MICRON);
+    StepsPerMicronNP.fill(getDeviceName(), "FOCUS_STEPS_PER_MICRON", "Conversion",
+                          OPTIONS_TAB, IP_RW, 60, IPS_IDLE);
+
+    // Position in microns
+    MicronPositionNP[0].fill("MICRON_POSITION", "Microns", "%.2f", 0, 1e8, 0., 0.);
+    MicronPositionNP.fill(getDeviceName(), "FOCUS_MICRON_POSITION", "Position",
+                          MAIN_CONTROL_TAB, IP_RO, 0, IPS_IDLE);
 
     // Setup limits
     FocusMaxPosNP[0].setValue(1e7);
@@ -147,6 +151,11 @@ bool EFA::updateProperties()
     {
         getStartupValues();
 
+        // Load the saved conversion before the position in microns is first calculated
+        StepsPerMicronNP.load();
+        updateMicronPosition(false);
+        defineProperty(MicronPositionNP);
+
         defineProperty(InfoTP);
         defineProperty(CalibrationStateSP);
 
@@ -161,9 +170,11 @@ bool EFA::updateProperties()
         // Options
         defineProperty(ApproachDirectionSP);
         defineProperty(StopDetectSP);
+        defineProperty(StepsPerMicronNP);
     }
     else
     {
+        deleteProperty(MicronPositionNP);
         deleteProperty(InfoTP);
         deleteProperty(CalibrationStateSP);
 
@@ -176,6 +187,7 @@ bool EFA::updateProperties()
 
         deleteProperty(ApproachDirectionSP);
         deleteProperty(StopDetectSP);
+        deleteProperty(StepsPerMicronNP);
     }
 
     return true;
@@ -399,6 +411,23 @@ bool EFA::ISNewNumber(const char *dev, const char *name, double values[], char *
             FanControlNP.apply();
             return true;
         }
+        // Steps per micron
+        else if (StepsPerMicronNP.isNameMatch(name))
+        {
+            if (StepsPerMicronNP.update(values, names, n))
+            {
+                StepsPerMicronNP.setState(IPS_OK);
+                StepsPerMicronNP.apply();
+                updateMicronPosition(isConnected());
+                saveConfig(StepsPerMicronNP);
+            }
+            else
+            {
+                StepsPerMicronNP.setState(IPS_ALERT);
+                StepsPerMicronNP.apply();
+            }
+            return true;
+        }
     }
 
     return INDI::Focuser::ISNewNumber(dev, name, values, names, n);
@@ -482,15 +511,6 @@ bool EFA::AbortFocuser()
     readPosition();
     uint32_t currentPos = static_cast<uint32_t>(FocusAbsPosNP[0].getValue());
     return MoveAbsFocuser(currentPos) != IPS_ALERT;
-}
-
-/////////////////////////////////////////////////////////////////////////////
-/// Set Focuser Speed
-/// Maps the INDI speed (1-9) to the EFA positive and negative slew rates.
-/////////////////////////////////////////////////////////////////////////////
-bool EFA::SetFocuserSpeed(int speed)
-{
-    return setMotorSlewRate(static_cast<uint8_t>(speed));
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -601,6 +621,8 @@ void EFA::TimerHit()
         FocusAbsPosNP.apply();
     }
 
+    updateMicronPosition();
+
     IN_TIMER = false;
 
     SetTimer(getCurrentPollingPeriod());
@@ -652,6 +674,7 @@ bool EFA::saveConfigItems(FILE * fp)
     if (FanControlNP.getState() == IPS_OK)
         FanControlNP.save(fp);
     FanDisconnectSP.save(fp);
+    StepsPerMicronNP.save(fp);
     // ApproachDirectionSP and StopDetectSP are stored in hardware EEPROM.
     // They are read back at startup via getStartupValues() and should not
     // be saved to or restored from config to avoid sending redundant
@@ -668,7 +691,6 @@ void EFA::getStartupValues()
     readCalibrationState();
     readFanState();
     readTemperature();
-    readSlewRate();
     readApproachDirection();
     readStopDetect();
 
@@ -688,6 +710,24 @@ void EFA::getStartupValues()
         FocusAbsPosNP.updateMinMax();
         FocusMaxPosNP.updateMinMax();
     }
+}
+
+/////////////////////////////////////////////////////////////////////////////
+/// Update position in microns
+/// Follows the encoder position and its state, so it also tracks sync and a change of the conversion.
+/////////////////////////////////////////////////////////////////////////////
+void EFA::updateMicronPosition(bool notify)
+{
+    const double microns = FocusAbsPosNP[0].getValue() / StepsPerMicronNP[0].getValue();
+    const IPState state = (FocusAbsPosNP.getState() == IPS_BUSY) ? IPS_BUSY : IPS_OK;
+
+    if (std::fabs(microns - MicronPositionNP[0].getValue()) < 1e-6 && state == MicronPositionNP.getState())
+        return;
+
+    MicronPositionNP[0].setValue(microns);
+    MicronPositionNP.setState(state);
+    if (notify)
+        MicronPositionNP.apply();
 }
 
 /////////////////////////////////////////////////////////////////////////////
@@ -747,6 +787,9 @@ int EFA::readPacket(int fd, uint8_t *buf, int nbytes, int timeout, int *nbytes_r
             char errstr[MAXRBUF] = {0};
             tty_error_msg(rc, errstr, MAXRBUF);
             LOGF_DEBUG("Looking for SOM (%02X); found %s", DRIVER_SOM, errstr);
+            // Only keep scanning past non-SOM bytes. A timeout means nothing more is coming,
+            // so waiting out the timeout again would just block the driver for longer.
+            break;
         }
     }
     if (rc != TTY_OK || read_bytes != 1 || buf[0] != DRIVER_SOM)
@@ -842,9 +885,14 @@ bool EFA::sendCommand(const uint8_t * cmd, uint8_t *res, uint32_t cmd_len, uint3
             usleep(100000);
         }
 
-        if (rc < 0 || (bits & TIOCM_CTS) != 0)
+        if (rc < 0)
         {
-            LOGF_ERROR("CTS timed out: %s", strerror(errno));
+            LOGF_ERROR("Failed to read CTS state: %s", strerror(errno));
+            return false;
+        }
+        else if ((bits & TIOCM_CTS) != 0)
+        {
+            LOG_ERROR("CTS timed out: serial bus is still busy.");
             return false;
         }
 
@@ -856,6 +904,8 @@ bool EFA::sendCommand(const uint8_t * cmd, uint8_t *res, uint32_t cmd_len, uint3
         {
             LOGF_DEBUG("CMD: %s", hexbuf);
         }
+        // Discard any stale input so a late response to an earlier command is not taken as ours
+        tcflush(PortFD, TCIFLUSH);
         rc = writeBytes(PortFD, cmd, cmd_len, &nbytes_written);
 
         if (rc != TTY_OK)
@@ -977,83 +1027,6 @@ bool EFA::readMaxSlewLimit()
     }
 
     return false;
-}
-
-/////////////////////////////////////////////////////////////////////////////
-/// Read Motor Slew Rate
-/////////////////////////////////////////////////////////////////////////////
-bool EFA::readSlewRate()
-{
-    // Read the positive (outward) slew rate and use it as the current speed
-    uint8_t cmd[DRIVER_LEN] = {0}, res[DRIVER_LEN] = {0}, len = 6;
-
-    cmd[0] = DRIVER_SOM;
-    cmd[1] = 0x03;
-    cmd[2] = DEVICE_PC;
-    cmd[3] = DEVICE_FOC;
-    cmd[4] = MTR_PMSLEW_RATE;
-    cmd[5] = calculateCheckSum(cmd, len);
-
-    if (!validateLengths(cmd, len))
-        return false;
-
-    if (!sendCommand(cmd, res, len, DRIVER_LEN))
-        return false;
-
-    uint8_t rate = res[5];
-    if (rate >= 1 && rate <= 9)
-    {
-        FocusSpeedNP[0].setValue(rate);
-        FocusSpeedNP.setState(IPS_OK);
-    }
-
-    return true;
-}
-
-/////////////////////////////////////////////////////////////////////////////
-/// Set Motor Slew Rate
-/// Sets both positive (outward) and negative (inward) slew rates to the same value.
-/////////////////////////////////////////////////////////////////////////////
-bool EFA::setMotorSlewRate(uint8_t rate)
-{
-    uint8_t cmd[DRIVER_LEN] = {0}, res[DRIVER_LEN] = {0}, len = 7;
-
-    // Set positive (outward) rate
-    cmd[0] = DRIVER_SOM;
-    cmd[1] = 0x04;
-    cmd[2] = DEVICE_PC;
-    cmd[3] = DEVICE_FOC;
-    cmd[4] = MTR_PMSLEW_RATE;
-    cmd[5] = rate;
-    cmd[6] = calculateCheckSum(cmd, len);
-
-    if (!validateLengths(cmd, len))
-        return false;
-
-    if (!sendCommand(cmd, res, len, DRIVER_LEN))
-        return false;
-
-    if (res[5] != 1)
-        return false;
-
-    // Set negative (inward) rate
-    memset(cmd, 0, sizeof(cmd));
-    memset(res, 0, sizeof(res));
-    cmd[0] = DRIVER_SOM;
-    cmd[1] = 0x04;
-    cmd[2] = DEVICE_PC;
-    cmd[3] = DEVICE_FOC;
-    cmd[4] = MTR_NMSLEW_RATE;
-    cmd[5] = rate;
-    cmd[6] = calculateCheckSum(cmd, len);
-
-    if (!validateLengths(cmd, len))
-        return false;
-
-    if (!sendCommand(cmd, res, len, DRIVER_LEN))
-        return false;
-
-    return (res[5] == 1);
 }
 
 /////////////////////////////////////////////////////////////////////////////

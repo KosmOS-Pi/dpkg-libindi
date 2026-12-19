@@ -26,6 +26,7 @@
 
 using namespace INDI::AlignmentSubsystem;
 
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <memory>
@@ -42,11 +43,14 @@ static std::unique_ptr<ScopeSim> telescope_sim(new ScopeSim());
 
 ScopeSim::ScopeSim(): GI(this)
 {
+    setVersion(1, 1);
+
     DBG_SCOPE = static_cast<uint32_t>(INDI::Logger::getInstance().addDebugLevel("Scope Verbose", "SCOPE"));
 
     SetTelescopeCapability(TELESCOPE_CAN_PARK | TELESCOPE_CAN_SYNC | TELESCOPE_CAN_GOTO | TELESCOPE_CAN_ABORT |
                            TELESCOPE_HAS_TIME | TELESCOPE_HAS_LOCATION | TELESCOPE_HAS_TRACK_MODE | TELESCOPE_CAN_CONTROL_TRACK |
-                           TELESCOPE_HAS_TRACK_RATE | TELESCOPE_CAN_HOME_FIND | TELESCOPE_CAN_HOME_SET | TELESCOPE_CAN_HOME_GO,
+                           TELESCOPE_HAS_TRACK_RATE | TELESCOPE_CAN_HOME_FIND | TELESCOPE_CAN_HOME_SET | TELESCOPE_CAN_HOME_GO |
+                           TELESCOPE_CAN_SET_MOUNT_TYPE,
                            4
                           );
 
@@ -70,9 +74,6 @@ bool ScopeSim::initProperties()
 {
     /* Make sure to init parent properties first */
     INDI::Telescope::initProperties();
-
-    // Override the mount type property to make it writable in the simulator
-    MountTypeSP.fill(getDeviceName(), "TELESCOPE_MOUNT_TYPE", "Mount Type", MOTION_TAB, IP_RW, ISR_1OFMANY, 60, IPS_IDLE);
 
 #ifdef USE_SIM_TAB
     // alignment properties, these are in the Simulation tab
@@ -100,8 +101,18 @@ bool ScopeSim::initProperties()
     mountAxisNP.fill(getDeviceName(), "MOUNT_AXES", "Mount Axes",
                      "Simulation", IP_RO, 0, IPS_IDLE);
 
-    decBacklashNP[0].fill("DEC_BACKLASH", "DEC Backlash (ms)", "%.0f", 0, 5000, 0, 0);
-    decBacklashNP.fill(getDeviceName(), "DEC_BACKLASH", "DEC Backlash",
+    // Bad guiding: backlash is pulse time lost after a direction reversal, rate is the
+    // actual axis motion relative to the guide rate, jitter randomly changes each pulse
+    // duration by up to +/- that percentage and drop is the chance a pulse is ignored.
+    guideErrorsNP[GE_BACKLASH_RA + RA_AXIS].fill("RA_BACKLASH", "RA Backlash (ms)", "%.0f", 0, 5000, 0, 0);
+    guideErrorsNP[GE_BACKLASH_RA + DEC_AXIS].fill("DEC_BACKLASH", "DEC Backlash (ms)", "%.0f", 0, 5000, 0, 0);
+    guideErrorsNP[GE_RATE_RA + RA_AXIS].fill("RA_RATE", "RA Rate (%)", "%.0f", 0, 300, 0, 100);
+    guideErrorsNP[GE_RATE_RA + DEC_AXIS].fill("DEC_RATE", "DEC Rate (%)", "%.0f", 0, 300, 0, 100);
+    guideErrorsNP[GE_JITTER_RA + RA_AXIS].fill("RA_JITTER", "RA Jitter (%)", "%.0f", 0, 100, 0, 0);
+    guideErrorsNP[GE_JITTER_RA + DEC_AXIS].fill("DEC_JITTER", "DEC Jitter (%)", "%.0f", 0, 100, 0, 0);
+    guideErrorsNP[GE_DROP_RA + RA_AXIS].fill("RA_DROP", "RA Dropped (%)", "%.0f", 0, 100, 0, 0);
+    guideErrorsNP[GE_DROP_RA + DEC_AXIS].fill("DEC_DROP", "DEC Dropped (%)", "%.0f", 0, 100, 0, 0);
+    guideErrorsNP.fill(getDeviceName(), "GUIDE_ERRORS", "Guide Errors",
                        "Simulation", IP_RW, 0, IPS_IDLE);
 
     PACDeviceTP[0].fill("PAC_DEVICE", "Alignment Corrector", "Alignment Correction Simulator");
@@ -110,7 +121,10 @@ bool ScopeSim::initProperties()
 
     const char *pacDevice = PACDeviceTP[0].getText();
     if (pacDevice && strlen(pacDevice) > 0)
+    {
         IDSnoopDevice(pacDevice, "PAC_MANUAL_ADJUSTMENT");
+        IDSnoopDevice(pacDevice, "CORRECTION_GAIN");
+    }
 
 #endif
 
@@ -155,29 +169,38 @@ bool ScopeSim::initProperties()
 
 void ScopeSim::ISGetProperties(const char *dev)
 {
+    // Every client sends getProperties. Load the config for the first one only, so that runtime
+    // changes such as PAC corrections to the mount model survive another client connecting.
+    // Must be checked before the parent call, which completes the initialization.
+    const bool firstClient = !isInitializationComplete();
+
     /* First we let our parent populate */
     INDI::Telescope::ISGetProperties(dev);
 
 #ifdef USE_SIM_TAB
-    // Load mount type settings and apply immediately so axis track rates and
-    // alignment.mountType are correct before the first ReadScopeStatus tick.
-    MountTypeSP.load();
-    MountTypeSP.apply();
     defineProperty(simPierSideSP);
-    simPierSideSP.load();
-    updateMountAndPierSide();
     defineProperty(mountModelNP);
-    mountModelNP.load();
-    alignment.setCorrections(mountModelNP[MM_IH].getValue() / 60.0, mountModelNP[MM_ID].getValue() / 60.0,
-                             mountModelNP[MM_CH].getValue() / 60.0, mountModelNP[MM_NP].getValue() / 60.0,
-                             mountModelNP[MM_MA].getValue() / 60.0, mountModelNP[MM_ME].getValue() / 60.0);
     defineProperty(mountAxisNP);
     defineProperty(flipHourAngleNP);
-    flipHourAngleNP.load();
-    defineProperty(decBacklashNP);
-    decBacklashNP.load();
+    defineProperty(guideErrorsNP);
     defineProperty(PACDeviceTP);
-    PACDeviceTP.load();
+
+    if (firstClient)
+    {
+        // Load mount type settings and apply immediately so axis track rates and
+        // alignment.mountType are correct before the first ReadScopeStatus tick.
+        MountTypeSP.load();
+        MountTypeSP.apply();
+        simPierSideSP.load();
+        updateMountAndPierSide();
+        mountModelNP.load();
+        alignment.setCorrections(mountModelNP[MM_IH].getValue() / 60.0, mountModelNP[MM_ID].getValue() / 60.0,
+                                 mountModelNP[MM_CH].getValue() / 60.0, mountModelNP[MM_NP].getValue() / 60.0,
+                                 mountModelNP[MM_MA].getValue() / 60.0, mountModelNP[MM_ME].getValue() / 60.0);
+        flipHourAngleNP.load();
+        guideErrorsNP.load();
+        PACDeviceTP.load();
+    }
 #endif
     m_currentAz  = axisPrimary.position.Degrees();
     m_currentAlt = axisSecondary.position.Degrees();
@@ -255,12 +278,17 @@ bool ScopeSim::updateProperties()
             m_targetDEC  = m_currentDEC;
         }
 
+        // A new connection starts from the system clock until the client sets TIME_UTC
+        alignment.clockOffsetDays = 0;
         sendTimeFromSystem();
 
 #ifdef USE_SIM_TAB
         const char *pacDevice = PACDeviceTP[0].getText();
         if (pacDevice && strlen(pacDevice) > 0)
+        {
             IDSnoopDevice(pacDevice, "PAC_MANUAL_ADJUSTMENT");
+            IDSnoopDevice(pacDevice, "CORRECTION_GAIN");
+        }
 #endif
 
         defineProperty(EqPENP);
@@ -317,7 +345,7 @@ void ScopeSim::updateCurrentCoordsFromAxes()
             INDI::IEquatorialCoordinates raCoords{ encoderRA, instDec.Degrees() };
             TelescopeDirectionVector tdv =
                 TelescopeDirectionVectorFromEquatorialCoordinates(raCoords);
-            corrected = TransformTelescopeToCelestialJD(tdv, corrRA, corrDec, ln_get_julian_from_sys());
+            corrected = TransformTelescopeToCelestialJD(tdv, corrRA, corrDec, alignment.julianDate());
         }
         if (corrected)
         {
@@ -341,7 +369,7 @@ bool ScopeSim::ReadScopeStatus()
             TrackModeSP.findOnSwitchIndex() != TRACK_CUSTOM)
     {
         double dt      = getCurrentPollingPeriod() / 1000.0;
-        double JDnow   = ln_get_julian_from_sys();
+        double JDnow   = alignment.julianDate();
         double JDoffset = dt / 86400.0;
 
         // RA drift rate relative to sidereal for the selected track mode, in hours/sec.
@@ -416,14 +444,7 @@ bool ScopeSim::ReadScopeStatus()
     axisPrimary.update();
     axisSecondary.update();
 
-    // True pointing: apply Wallace error injection to get where the scope physically points.
-    // Published as EQUATORIAL_PE so the CCD simulator generates star fields at this position.
-    Angle trueRa, trueDec;
-    alignment.mountToApparentRaDec(axisPrimary.position, axisSecondary.position, &trueRa, &trueDec);
-    EqPENP[PE_RA].setValue(trueRa.Hours());
-    EqPENP[PE_DEC].setValue(trueDec.Degrees());
-    EqPENP.setState(IPS_OK);
-    EqPENP.apply();
+    publishTruePointing();
 
     // Raw encoder position: what the mount "reports" without knowing its own errors.
     // This is what EQUATORIAL_EOD_COORD carries and what the INDI alignment module uses.
@@ -519,8 +540,8 @@ bool ScopeSim::ReadScopeStatus()
         mountAxisNP[PRIMARY].setValue(PrimaryAngle);
         mountAxisNP[SECONDARY].setValue(SecondaryAngle);
 
-        LOGF_EXTRA1("new %s: %f, ra %f", axisPrimary.axisName, PrimaryAngle, trueRa.Hours());
-        LOGF_EXTRA1("new %s: %f, dec %f", axisSecondary.axisName, SecondaryAngle, trueDec.Degrees());
+        LOGF_EXTRA1("new %s: %f, ra %f", axisPrimary.axisName, PrimaryAngle, EqPENP[PE_RA].getValue());
+        LOGF_EXTRA1("new %s: %f, dec %f", axisSecondary.axisName, SecondaryAngle, EqPENP[PE_DEC].getValue());
 
         mountAxisNP.apply();
     }
@@ -571,7 +592,7 @@ bool ScopeSim::Goto(double r, double d)
     if (GetAlignmentDatabase().size() >= 1)
     {
         TelescopeDirectionVector tdv;
-        if (TransformCelestialToTelescopeJD(r, d, ln_get_julian_from_sys(), tdv))
+        if (TransformCelestialToTelescopeJD(r, d, alignment.julianDate(), tdv))
         {
             // The TDV now encodes encoder RA (time-stable), so decode with
             // EquatorialCoordinatesFromTelescopeDirectionVector — no LST conversion needed.
@@ -602,7 +623,7 @@ bool ScopeSim::Sync(double ra, double dec)
     // sync+goto cycles converge rather than diverging.
 
     AlignmentDatabaseEntry entry;
-    entry.ObservationJulianDate = ln_get_julian_from_sys();
+    entry.ObservationJulianDate = alignment.julianDate();
     entry.RightAscension        = ra;
     entry.Declination           = dec;
     entry.PrivateDataSize       = 0;
@@ -781,12 +802,12 @@ bool ScopeSim::ISNewNumber(const char *dev, const char *name, double values[], c
             alignment.setFlipHourAngle(flipHourAngleNP[0].getValue());
             return true;
         }
-        if (decBacklashNP.isNameMatch(name))
+        if (guideErrorsNP.isNameMatch(name))
         {
-            decBacklashNP.update(values, names, n);
-            decBacklashNP.setState(IPS_OK);
-            decBacklashNP.apply();
-            m_DecGuideBacklashMs = decBacklashNP[0].getValue();
+            guideErrorsNP.update(values, names, n);
+            guideErrorsNP.setState(IPS_OK);
+            guideErrorsNP.apply();
+            saveConfig(guideErrorsNP);
             return true;
         }
 #endif
@@ -804,17 +825,6 @@ bool ScopeSim::ISNewSwitch(const char *dev, const char *name, ISState *states, c
     if (dev != nullptr && strcmp(dev, getDeviceName()) == 0)
     {
 #ifdef USE_SIM_TAB
-        if (MountTypeSP.isNameMatch(name))
-        {
-            if (!MountTypeSP.update(states, names, n))
-                return false;
-
-            MountTypeSP.setState(IPS_OK);
-            MountTypeSP.apply();
-            updateMountAndPierSide();
-            saveConfig(MountTypeSP);
-            return true;
-        }
         if (simPierSideSP.isNameMatch(name))
         {
             if (!simPierSideSP.update(states, names, n))
@@ -862,9 +872,16 @@ bool ScopeSim::ISNewText(const char *dev, const char *name, char *texts[], char 
             PACDeviceTP.update(texts, names, n);
             PACDeviceTP.apply();
 
+            // A PAC without CORRECTION_GAIN makes the full move
+            m_snoopedGain = 1.0;
+            m_PACMoveActive = false;
+
             const char *pacDevice = PACDeviceTP[0].getText();
             if (pacDevice && strlen(pacDevice) > 0)
+            {
                 IDSnoopDevice(pacDevice, "PAC_MANUAL_ADJUSTMENT");
+                IDSnoopDevice(pacDevice, "CORRECTION_GAIN");
+            }
 
             saveConfig(PACDeviceTP);
             return true;
@@ -873,6 +890,52 @@ bool ScopeSim::ISNewText(const char *dev, const char *name, char *texts[], char 
 #endif
     ProcessAlignmentTextProperties(this, name, texts, names, n);
     return INDI::Telescope::ISNewText(dev, name, texts, names, n);
+}
+
+#ifdef USE_SIM_TAB
+void ScopeSim::applyPACCorrection()
+{
+    // The steps move the polar axis like a real PAC: a positive azimuth step moves it East, a positive altitude
+    // step raises it. MM_MA > 0 means the axis is west of the pole and MM_ME > 0 that it is too low, so a move
+    // East or up reduces them. Clients send the correction, i.e. the negative of the measured error.
+    // The azimuth step is in degrees of azimuth. Near the pole a degree of azimuth spans cos(latitude) degrees
+    // on the sky, which is what MM_MA measures. The gain simulates a PAC that moves less than requested.
+    const double cosLat = std::cos(alignment.latitude.radians());
+    const double oldMA = mountModelNP[MM_MA].getValue();
+    const double oldME = mountModelNP[MM_ME].getValue();
+    const double newMA = oldMA - m_snoopedAzError * 60.0 * cosLat * m_snoopedGain;
+    const double newME = oldME - m_snoopedAltError * 60.0 * m_snoopedGain;
+
+    mountModelNP[MM_MA].setValue(newMA);
+    mountModelNP[MM_ME].setValue(newME);
+    alignment.setCorrections(mountModelNP[MM_IH].getValue() / 60.0, mountModelNP[MM_ID].getValue() / 60.0,
+                             mountModelNP[MM_CH].getValue() / 60.0, mountModelNP[MM_NP].getValue() / 60.0,
+                             mountModelNP[MM_MA].getValue() / 60.0, mountModelNP[MM_ME].getValue() / 60.0);
+
+    mountModelNP.setState(IPS_OK);
+    mountModelNP.apply();
+
+    LOGF_INFO("Applied PAC correction: MA %.4f -> %.4f, ME %.4f -> %.4f (arcmin, gain %.0f%%)",
+              oldMA, newMA, oldME, newME, m_snoopedGain * 100);
+
+    // Publish the new true pointing right away instead of at the next ReadScopeStatus,
+    // so the CCD simulator has it long before the PAC reports the move complete.
+    publishTruePointing();
+    updateCurrentCoordsFromAxes();
+    NewRaDec(m_currentRA, m_currentDEC);
+}
+#endif
+
+void ScopeSim::publishTruePointing()
+{
+    // True pointing: apply Wallace error injection to get where the scope physically points.
+    // Published as EQUATORIAL_PE so the CCD simulator generates star fields at this position.
+    Angle trueRa, trueDec;
+    alignment.mountToApparentRaDec(axisPrimary.position, axisSecondary.position, &trueRa, &trueDec);
+    EqPENP[PE_RA].setValue(trueRa.Hours());
+    EqPENP[PE_DEC].setValue(trueDec.Degrees());
+    EqPENP.setState(IPS_OK);
+    EqPENP.apply();
 }
 
 bool ScopeSim::ISSnoopDevice(XMLEle *root)
@@ -899,36 +962,24 @@ bool ScopeSim::ISSnoopDevice(XMLEle *root)
                     m_snoopedAltError = atof(pcdataXMLEle(ep));
             }
 
-            // Only update the mount model once the physical move has completed (state = Ok).
+            // Apply each move once, when the PAC starts it (state = Busy). A client takes its next frame as
+            // soon as it sees the move complete (state = Ok), and the CCD simulator renders a frame when the
+            // exposure starts. Applying the move on Ok raced with that frame, which then showed the old position.
+            // A move the driver completes at once (e.g. 0/0) reports Ok without Busy and moves nothing.
             const char *stateStr = findXMLAttValu(root, "state");
-            if (!strcmp(stateStr, "Ok"))
+            const bool busy = stateStr && !strcmp(stateStr, "Busy");
+            if (busy && !m_PACMoveActive)
+                applyPACCorrection();
+            m_PACMoveActive = busy;
+            return true;
+        }
+
+        if (!strcmp(propName, "CORRECTION_GAIN"))
+        {
+            for (XMLEle *ep = nextXMLEle(root, 1); ep != nullptr; ep = nextXMLEle(root, 0))
             {
-                // The PAA's azStep and MM_MA use opposite sign conventions:
-                //   azStep > 0 (correction East) ↔ MM_MA decreases in the model
-                // Adding m_snoopedAzError to the current MM_MA correctly simulates
-                // the physical delta correction applied to the mount.
-                double oldMA = mountModelNP[MM_MA].getValue();
-                double oldME = mountModelNP[MM_ME].getValue();
-                double newMA = oldMA + m_snoopedAzError * 60.0;
-                double newME = oldME + m_snoopedAltError * 60.0;
-
-                mountModelNP[MM_MA].setValue(newMA);
-                mountModelNP[MM_ME].setValue(newME);
-                alignment.setCorrections(mountModelNP[MM_IH].getValue() / 60.0, mountModelNP[MM_ID].getValue() / 60.0,
-                                         mountModelNP[MM_CH].getValue() / 60.0, mountModelNP[MM_NP].getValue() / 60.0,
-                                         mountModelNP[MM_MA].getValue() / 60.0, mountModelNP[MM_ME].getValue() / 60.0);
-
-                mountModelNP.setState(IPS_OK);
-                mountModelNP.apply();
-
-                LOGF_INFO("Applied PAC correction: MA %.4f -> %.4f, ME %.4f -> %.4f (arcmin)",
-                          oldMA, newMA, oldME, newME);
-
-                // Force an immediate coordinate update so that the next CCD capture
-                // uses the corrected pointing rather than waiting up to one full
-                // polling cycle (default 500 ms) for ReadScopeStatus to run.
-                updateCurrentCoordsFromAxes();
-                NewRaDec(m_currentRA, m_currentDEC);
+                if (!strcmp(findXMLAttValu(ep, "name"), "GAIN"))
+                    m_snoopedGain = atof(pcdataXMLEle(ep)) / 100.0;
             }
             return true;
         }
@@ -984,48 +1035,51 @@ bool ScopeSim::MoveWE(INDI_DIR_WE dir, TelescopeMotionCommand command)
     return true;
 }
 
-uint32_t ScopeSim::backlashComputation(uint32_t ms)
+uint32_t ScopeSim::applyGuideErrors(int axis, double &rate, uint32_t ms)
 {
-    if (m_DecGuideRemainingBacklash <= 0)
-    {
-        m_DecGuideRemainingBacklash = 0;
-    }
-    else if (m_DecGuideRemainingBacklash >= ms)
-    {
-        m_DecGuideRemainingBacklash -= ms;
-        ms = 0;
-    }
-    else
-    {
-        ms -= m_DecGuideRemainingBacklash;
-        m_DecGuideRemainingBacklash = 0;
-    }
-    return ms;
-}
+    const char *axisName = (axis == RA_AXIS) ? "RA" : "DEC";
+    std::uniform_real_distribution<double> uniform(0.0, 1.0);
 
-uint32_t ScopeSim::applyDecBacklash(double rate, uint32_t ms)
-{
-    const bool changingDirections = (rate < 0 && m_GuideDecLastNorth) ||
-                                    (rate > 0 && !m_GuideDecLastNorth);
-    m_GuideDecLastNorth = rate >= 0;
-
-    if (!changingDirections)
+    // A dropped pulse never reaches the motor, so it leaves the backlash state alone.
+    if (uniform(m_GuideRng) * 100 < guideErrorsNP[GE_DROP_RA + axis].getValue())
     {
-        ms = backlashComputation(ms);
-        return ms;
+        LOGF_DEBUG("%s guide pulse of %u ms dropped.", axisName, ms);
+        return 0;
     }
-    else
+
+    const double jitter = guideErrorsNP[GE_JITTER_RA + axis].getValue();
+    if (jitter > 0)
     {
-        if (m_DecGuideRemainingBacklash <= 0)
-            m_DecGuideRemainingBacklash = m_DecGuideBacklashMs;
-        else if (m_DecGuideRemainingBacklash >= m_DecGuideBacklashMs)
-            m_DecGuideRemainingBacklash = 0;
+        const uint32_t requested = ms;
+        ms = static_cast<uint32_t>(std::lround(ms * (1 + (2 * uniform(m_GuideRng) - 1) * jitter / 100)));
+        LOGF_DEBUG("%s guide pulse jitter: %u ms => %u ms", axisName, requested, ms);
+    }
+
+    // In milliseconds. Doesn't depend on guide rate.
+    const uint32_t backlash = static_cast<uint32_t>(guideErrorsNP[GE_BACKLASH_RA + axis].getValue());
+    uint32_t &remaining = m_GuideRemainingBacklash[axis];
+    const bool positive = rate >= 0;
+    if (positive != m_GuideLastPositive[axis])
+    {
+        if (remaining == 0)
+            remaining = backlash;
+        else if (remaining >= backlash)
+            remaining = 0;
         else
-            m_DecGuideRemainingBacklash = m_DecGuideBacklashMs - m_DecGuideRemainingBacklash;
-
-        ms = backlashComputation(ms);
-        return ms;
+            remaining = backlash - remaining;
     }
+    m_GuideLastPositive[axis] = positive;
+
+    const uint32_t taken = std::min(remaining, ms);
+    if (taken > 0)
+    {
+        remaining -= taken;
+        ms -= taken;
+        LOGF_DEBUG("%s backlash took %u ms of the guide pulse, %u ms left to clear.", axisName, taken, remaining);
+    }
+
+    rate *= guideErrorsNP[GE_RATE_RA + axis].getValue() / 100.0;
+    return ms;
 }
 
 void ScopeSim::guideAltAzDecomposed(double dNS, double dEW, uint32_t ms)
@@ -1069,16 +1123,17 @@ void ScopeSim::guideAltAzDecomposed(double dNS, double dEW, uint32_t ms)
 
 IPState ScopeSim::GuideNorth(uint32_t ms)
 {
+    double rate = GuideRateNP[DEC_AXIS].getValue();
     if (m_MountType == Alignment::MOUNT_TYPE::ALTAZ)
     {
-        guideAltAzDecomposed(GuideRateNP[DEC_AXIS].getValue(), 0.0, ms);
+        ms = applyGuideErrors(DEC_AXIS, rate, ms);
+        guideAltAzDecomposed(rate, 0.0, ms);
     }
     else
     {
-        double rate = GuideRateNP[DEC_AXIS].getValue();
         if (HasPierSide() && (currentPierSide == PIER_WEST)) // see scopsim_helper.cpp: alignment
             rate = -rate;
-        ms = applyDecBacklash(rate, ms);
+        ms = applyGuideErrors(DEC_AXIS, rate, ms);
         axisSecondary.StartGuide(rate, ms);
     }
     guidingNS = true;
@@ -1087,17 +1142,18 @@ IPState ScopeSim::GuideNorth(uint32_t ms)
 
 IPState ScopeSim::GuideSouth(uint32_t ms)
 {
+    double rate = -GuideRateNP[DEC_AXIS].getValue();
     if (m_MountType == Alignment::MOUNT_TYPE::ALTAZ)
     {
-        guideAltAzDecomposed(-GuideRateNP[DEC_AXIS].getValue(), 0.0, ms);
+        ms = applyGuideErrors(DEC_AXIS, rate, ms);
+        guideAltAzDecomposed(rate, 0.0, ms);
     }
     else
     {
-        double rate = GuideRateNP[DEC_AXIS].getValue();
         if (HasPierSide() && (currentPierSide == PIER_WEST)) // see scopsim_helper.cpp: alignment
             rate = -rate;
-        ms = applyDecBacklash(-rate, ms);
-        axisSecondary.StartGuide(-rate, ms);
+        ms = applyGuideErrors(DEC_AXIS, rate, ms);
+        axisSecondary.StartGuide(rate, ms);
     }
     guidingNS = true;
     return IPS_BUSY;
@@ -1105,20 +1161,24 @@ IPState ScopeSim::GuideSouth(uint32_t ms)
 
 IPState ScopeSim::GuideEast(uint32_t ms)
 {
+    double rate = -GuideRateNP[RA_AXIS].getValue();
+    ms = applyGuideErrors(RA_AXIS, rate, ms);
     if (m_MountType == Alignment::MOUNT_TYPE::ALTAZ)
-        guideAltAzDecomposed(0.0, -GuideRateNP[RA_AXIS].getValue(), ms);
+        guideAltAzDecomposed(0.0, rate, ms);
     else
-        axisPrimary.StartGuide(-GuideRateNP[RA_AXIS].getValue(), ms);
+        axisPrimary.StartGuide(rate, ms);
     guidingEW = true;
     return IPS_BUSY;
 }
 
 IPState ScopeSim::GuideWest(uint32_t ms)
 {
+    double rate = GuideRateNP[RA_AXIS].getValue();
+    ms = applyGuideErrors(RA_AXIS, rate, ms);
     if (m_MountType == Alignment::MOUNT_TYPE::ALTAZ)
-        guideAltAzDecomposed(0.0, GuideRateNP[RA_AXIS].getValue(), ms);
+        guideAltAzDecomposed(0.0, rate, ms);
     else
-        axisPrimary.StartGuide(GuideRateNP[RA_AXIS].getValue(), ms);
+        axisPrimary.StartGuide(rate, ms);
     guidingEW = true;
     return IPS_BUSY;
 }
@@ -1200,11 +1260,10 @@ bool ScopeSim::saveConfigItems(FILE *fp)
 
 #ifdef USE_SIM_TAB
     GuideRateNP.save(fp);
-    MountTypeSP.save(fp);
     simPierSideSP.save(fp);
     mountModelNP.save(fp);
     flipHourAngleNP.save(fp);
-    decBacklashNP.save(fp);
+    guideErrorsNP.save(fp);
     PACDeviceTP.save(fp);
 
 #endif
@@ -1220,6 +1279,26 @@ bool ScopeSim::updateLocation(double latitude, double longitude, double elevatio
 
     UpdateLocation(latitude, longitude, elevation);
     return true;
+}
+
+bool ScopeSim::updateTime(ln_date *utc, double utc_offset)
+{
+    INDI_UNUSED(utc_offset);
+
+    // Follow the client's clock: the sky (LST, hour angle, pier side) moves on from the time the client set,
+    // so it agrees with the client instead of the system clock
+    alignment.clockOffsetDays = ln_get_julian_day(utc) - ln_get_julian_from_sys();
+    LOGF_DEBUG("Simulated clock is %.3f s from the system clock", alignment.clockOffsetDays * 86400);
+    // The ALTAZ tracking servo predicts from Az/Alt samples taken at the old time; sample again
+    m_IsPipelinePrimed = false;
+    return true;
+}
+
+bool ScopeSim::SetMountType(TelescopeMountType type)
+{
+    INDI_UNUSED(type);
+    // Telescope has already selected the requested type in MountTypeSP.
+    return updateMountAndPierSide();
 }
 
 bool ScopeSim::updateMountAndPierSide()

@@ -453,9 +453,17 @@ int dispatch(XMLEle *root, char msg[])
                     }
                     // FIXME : here decode using shared buffer
                     int bloblen = pcdatalenXMLEle(ep);
-                    // enclen is optional and not required by INDI protocol
+                    // enclen is optional and not required by INDI protocol. It is
+                    // attacker-controlled, so only let it override the decode length when
+                    // it is a positive number no larger than the base64 payload actually
+                    // present; otherwise decode exactly what pcdata holds. This keeps the
+                    // malloc and the decoder bounded by the real buffer.
                     if (el)
-                        bloblen = atoi(valuXMLAtt(el));
+                    {
+                        int enclen = atoi(valuXMLAtt(el));
+                        if (enclen > 0 && enclen <= bloblen)
+                            bloblen = enclen;
+                    }
                     assert_mem(blobs[n] = (char*)malloc(3 * bloblen / 4));
                     blobsizes[n] = from64tobits_fast(blobs[n], pcdataXMLEle(ep), bloblen);
                     names[n]     = valuXMLAtt(na);
@@ -1042,9 +1050,9 @@ FILE *IUGetConfigFP(const char *filename, const char *dev, const char *mode, cha
         }
     }
 
-    stat(configFileName, &st);
-    /* If file is owned by root and current user is NOT root then abort */
-    if ( (st.st_uid == 0 && getuid() != 0) || (st.st_gid == 0 && getgid() != 0) )
+    /* If file is owned by root and current user is NOT root then abort. Only the owner matters: on macOS,
+     * new files take the group of their directory, so files in e.g. /tmp belong to group wheel (0). */
+    if (stat(configFileName, &st) == 0 && st.st_uid == 0 && getuid() != 0)
     {
         strncpy(errmsg,
                 "Config file is owned by root! This will lead to serious errors. To fix this, run: sudo chown -R $USER:$USER ~/.indi",

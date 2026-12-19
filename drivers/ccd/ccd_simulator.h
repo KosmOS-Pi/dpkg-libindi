@@ -18,13 +18,18 @@
 
 #pragma once
 
+#include <atomic>
+#include <chrono>
 #include <deque>
+#include <mutex>
+#include <random>
 #include <vector>
 #include <map>
 #include <string>
 
 #include <indiccd.h>
 #include "sky_renderer.h"
+#include "simulator_clock.h"
 #include "indifilterinterface.h"
 
 /**
@@ -135,7 +140,30 @@ class CCDSim : public INDI::CCD, public INDI::FilterInterface
         bool loadNextXISFImage(const std::string &filename);
 #endif
         bool setupParameters();
+
+        // Updates the planet sprite from xplanet when it is missing, stale, or its parameters changed.
+        // Caller must hold m_PlanetMutex.
         bool renderPlanet();
+        // Planet center in sensor pixels, from the mount pointing, guide pulses, drift and jitter.
+        // Caller must hold m_PlanetMutex.
+        void planetPosition(double &x, double &y);
+        // Draw the planet into the chip subframe: interleaved 8-bit RGB for streaming,
+        // planar 16-bit RGB for FITS captures. Caller must hold m_PlanetMutex.
+        void drawPlanetRGB8(uint8_t *buffer, double centerX, double centerY);
+        void drawPlanetRGB16(uint16_t *buffer, double centerX, double centerY);
+        // Put the planet back in the frame center at the current pointing and restart the drift
+        void recenterPlanet();
+
+        // Updates currentRA/currentDE (J2000) from the snooped mount position and guide pulses
+        void updatePointing();
+        // Shifts JNow ra (hours) and de (degrees) by the user pointing offset
+        void applyPointingOffset(double &ra, double &de);
+        // Periodic error offset in RA (degrees)
+        float periodicErrorOffset();
+        // Camera rotation (degrees): manual offset + snooped rotator + pier flip, or field rotation on an Alt-Az mount
+        double cameraRotation();
+        // Parallactic angle (degrees) of the pointing at the simulated time, 0 while the location is unknown
+        double parallacticAngle();
 
         // Turns on/off Bayer RGB simulation.
         void setBayerEnabled(bool onOff);
@@ -143,6 +171,16 @@ class CCDSim : public INDI::CCD, public INDI::FilterInterface
         float CalcTimeLeft(timeval start, float req);
 
         SkyRenderer m_Renderer;
+
+        // Defect layout of the primary sensor, regenerated whenever the resolution or the
+        // SIM_DEFECTS settings change.
+        void updateDefects();
+        std::vector<SensorDefect> m_Defects;
+        int m_DefectsXRes {0}, m_DefectsYRes {0}, m_DefectsHot {0}, m_DefectsCold {0};
+        double m_DefectsRate {0};
+
+        // Follows the client's TIME_UTC, so the rendered sky agrees with the telescope simulator's
+        SimulatorClock m_Clock;
 
         // ADU ceiling and magnitude calibration -- updated from INDI properties each frame.
         int   m_MaxVal        {65000};
@@ -177,6 +215,8 @@ class CCDSim : public INDI::CCD, public INDI::FilterInterface
         // Without a rotator device ("Manual Rotator") the rotator angle is
         // considered fixed to 0° and the camera rotation is equal to offset
         float m_RotationOffset { 0 };
+        // The snooped mount is Alt-Az, so the field turns with the parallactic angle
+        bool m_AltAzMount { false };
 
         bool m_SimulateBayer { false };
         bool m_SimulateTimeout { false };
@@ -199,8 +239,8 @@ class CCDSim : public INDI::CCD, public INDI::FilterInterface
         double currentRA { 0 };
         double currentDE { 0 };
         bool usePE { false };
-        double raPE  { 0 };   // J2000 RA  from snooped EQUATORIAL_PE (hours)
-        double decPE { 0 };   // J2000 Dec from snooped EQUATORIAL_PE (degrees)
+        double raPE  { 0 };   // JNow RA  from snooped EQUATORIAL_PE (hours)
+        double decPE { 0 };   // JNow Dec from snooped EQUATORIAL_PE (degrees)
         time_t RunStart;
 
         float guideNSOffset {0};
@@ -252,7 +292,28 @@ class CCDSim : public INDI::CCD, public INDI::FilterInterface
             SIM_TILT_TB
         };
 
+        // Fixed hot and cold pixels on the primary sensor, to test dark subtraction and defect maps.
+        INDI::PropertyNumber DefectSimulationNP {3};
+        enum
+        {
+            SIM_HOT_PIXELS,
+            SIM_COLD_PIXELS,
+            SIM_HOT_RATE
+        };
+
         INDI::PropertyNumber EqPENP {2};
+
+        // Parallactic angle added to the camera rotation while the mount is Alt-Az
+        INDI::PropertyNumber FieldRotationNP {1};
+
+        // Renders the sky away from where the mount points, so solved images disagree with the
+        // mount coordinates. Simulates a bad pointing model for testing alignment.
+        INDI::PropertyNumber PointingOffsetNP {2};
+        enum
+        {
+            SIM_OFFSET_RA,
+            SIM_OFFSET_DE
+        };
 
         INDI::PropertySwitch CoolerSP {2};
 
@@ -319,6 +380,18 @@ class CCDSim : public INDI::CCD, public INDI::FilterInterface
             PLANET_SIZE
         };
 
+        // Tracking errors and sky conditions applied to the planet position, for testing tracking
+        INDI::PropertyNumber PlanetDriftNP {4};
+        enum
+        {
+            PLANET_DRIFT_RA,
+            PLANET_DRIFT_DE,
+            PLANET_JITTER,
+            PLANET_TRANSPARENCY
+        };
+
+        INDI::PropertySwitch PlanetRecenterSP {1};
+
         // xplanet executable path and config file path
         INDI::PropertyText PlanetPathsTP {2};
         enum
@@ -335,16 +408,26 @@ class CCDSim : public INDI::CCD, public INDI::FilterInterface
         float m_PlanetSizeOverride {0.0f};  // 0 = use lookup table
         std::string m_XPlanetBinary {"xplanet"};
         std::string m_XPlanetConfig {"/usr/share/xplanet/config/default"};
-        time_t m_LastPlanetRenderTime {0};
-        bool m_LastRenderWasCacheHit {false};
-        std::vector<uint8_t> m_CachedPlanetBuffer;
-        std::vector<uint8_t> m_CachedStreamBuffer;   // raw xplanet PNG bytes for direct streaming
-        uint32_t m_CachedPlanetWidth {0};
-        uint32_t m_CachedPlanetHeight {0};
+        // Set to 0 to force a fresh xplanet render
+        std::atomic<time_t> m_LastPlanetRenderTime {0};
+        // Guards the sprite and the planet position, used by both the stream thread and exposures
+        std::mutex m_PlanetMutex;
+        // Planet disk scaled to its size on the sensor, interleaved 8-bit RGB, square
+        std::vector<uint8_t> m_PlanetSprite;
+        uint32_t m_PlanetSpriteSize {0};
+        std::vector<uint8_t> m_PlanetStreamFrame;
+        // Sky position (J2000 degrees) the planet sits at, taken from the pointing when recentered
+        bool m_PlanetPositionValid {false};
+        double m_PlanetRA {0};
+        double m_PlanetDE {0};
+        std::chrono::steady_clock::time_point m_PlanetDriftStart;
+        std::mt19937 m_PlanetRandom {std::random_device{}()};
+        // Mount is slewing; the planet is recentered when the slew ends
+        bool m_MountSlewing {false};
         float m_CachedFocalLength {0};
         float m_CachedPixelSizeX {0};
-        uint32_t m_CachedWidth {0};
         std::string m_CachedPlanet;
 
         static const constexpr char* SIMULATOR_TAB = "Simulator Config";
+        static const constexpr char* PLANET_TAB = "Planet";
 };
